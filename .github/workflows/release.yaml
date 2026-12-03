@@ -1,0 +1,614 @@
+name: Release
+
+# Publishes one machines-api release from holos-run/machines-api, which is
+# private: the multi-arch images ghcr.io/holos-run/machines-api:<version> and
+# ghcr.io/holos-run/machines-init:<version>, each signed with cosign, and a
+# GitHub release <version> in this public repository with the
+# kubectl-machines archives, the CRDs, machines-api-crds-<version>.yaml,
+# checksums, digests, and their signatures by the Holos project co-signing
+# key, checksums.asc and digests.asc.
+#
+# Two jobs, on two machines, so that no code of holos-run/machines-api ever
+# runs where a signing key or a token that can write is:
+#
+#  build, in the environment "build", which holds only the read-only deploy
+#  key MACHINES_API_DEPLOY_KEY, with a token that can only read this
+#  repository and no registry login. It checks the tag in a step of this
+#  file before any code of the checkout runs, then runs the checkout's
+#  cmd/release, which builds the images as OCI image layouts, the archives
+#  and the CRDs, pushes nothing and calls no GitHub API, and uploads them as
+#  one workflow artifact.
+#
+#  publish, in the environment "release", which holds only the signing
+#  secrets, with contents: write and packages: write. It never checks out
+#  holos-run/machines-api and runs no go, make or docker build: only this
+#  file's scripts, gpg, and a pinned crane and cosign, each checked against
+#  its sha256. It accepts from the artifact only the file names a release
+#  has, computes checksums and the image digests itself, pushes the layouts,
+#  signs, makes a draft release, uploads to it by id, downloads the assets
+#  back and compares them with what it signed, and only then publishes,
+#  which makes the tag <version> here on the dispatched commit.
+#
+# What is trusted: the tag is signed by a key in signing-keys/maintainers/,
+# so the source is what a maintainer released; the build job builds that
+# source with its own Makefile, Dockerfile and Go dependencies, and the
+# publish job signs what the build job produced. A signature here says "this
+# is what the Release workflow built from the maintainer's signed tag", not
+# that the build was reproducible or the dependencies sound. Nothing depends
+# on GitHub attestations or Sigstore's public-good services: cosign uploads
+# nothing to Rekor and asks Fulcio for nothing.
+#
+# Publishing is the last step, so a failure anywhere leaves at most a draft,
+# never a published, unsigned release. The publish job refuses a version
+# this repository already has a tag, a release or a draft for, so delete a
+# draft a failed run left before dispatching the version again.
+#
+# Dispatch only, from main, so every release is a deliberate act that names
+# its version. There is no pull_request or other trigger: this repository is
+# public, and no code from a pull request may run with the deploy key, the
+# signing keys or a token that can publish.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: >-
+          The release version, vX.Y.Z: the signed tag in
+          holos-run/machines-api, the image tags and the GitHub release
+        required: true
+        type: string
+
+# Two runs at once would race to push the same tags.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build
+    # A job "if" rather than a check in the program alone: a dispatch from
+    # another branch runs that branch's copy of this file. The environments,
+    # restricted to main, are what keep the deploy key and the signing
+    # secrets from such a run (README.md, One-time setup).
+    if: github.ref == 'refs/heads/main'
+    environment: build
+    # This repository is public, so the build runs on a hosted runner, free
+    # for a public repository; the org's garage runner group serves private
+    # repositories only.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Read this repository, for signing-keys/; nothing else. The token
+    # cannot write anywhere, and cmd/release is not given it.
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+    steps:
+      # The input names a ref below, so it is checked before anything uses
+      # it; it reaches every script through the environment, never the text.
+      - name: version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if ! [[ "${VERSION}" =~ ${re} ]]; then
+            echo "::error::version is not vX.Y.Z"
+            exit 1
+          fi
+
+      # The keys, from this repository at the dispatched commit, not from the
+      # checkout being released.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: release
+          persist-credentials: false
+
+      # holos-run/machines-api at the tag, with every branch and tag
+      # (fetch-depth 0 fetches refs/heads/* as refs/remotes/origin/* and the
+      # annotated tag objects), so the next step can check the tag and that
+      # the tagged commit is on main. The deploy key is read-only and is not
+      # left in the clone's config.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: holos-run/machines-api
+          ref: refs/tags/${{ inputs.version }}
+          ssh-key: ${{ secrets.MACHINES_API_DEPLOY_KEY }}
+          fetch-depth: 0
+          path: source
+          persist-credentials: false
+
+      # The tag is checked here, with this repository's keys and nothing from
+      # the checkout, before any code of the checkout runs: cmd/release checks
+      # it again, but a commit whose cmd/release skipped the check would pass
+      # its own. The tag must be annotated, name the checked-out commit and
+      # this version, carry a good signature from a key in
+      # signing-keys/maintainers/, in a keyring holding only those keys, and
+      # be on main. gpg reports a key it holds no trust for as a good
+      # signature of unknown validity, which git verify-tag accepts: being in
+      # signing-keys/maintainers/ is the trust.
+      - name: the tag is signed by a maintainer, on main
+        id: tag
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          ref="refs/tags/${VERSION}"
+          if ! git -C source rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+            echo "::error::the checkout has no origin/main to check the tag against"
+            exit 1
+          fi
+          kind="$(git -C source cat-file -t "${ref}")"
+          if [ "${kind}" != tag ]; then
+            echo "::error::${VERSION} is not an annotated tag (a ${kind}); make it with git tag -s"
+            exit 1
+          fi
+          head="$(git -C source rev-parse HEAD)"
+          header="$(git -C source cat-file tag "${ref}" | sed '/^$/q')"
+          object="$(sed -n 's/^object //p' <<<"${header}")"
+          type="$(sed -n 's/^type //p' <<<"${header}")"
+          name="$(sed -n 's/^tag //p' <<<"${header}")"
+          if [ "${object}" != "${head}" ] || [ "${type}" != commit ] \
+            || [ "${name}" != "${VERSION}" ]; then
+            echo "::error::the tag ${VERSION} names the ${type} ${object} as ${name}," \
+              "not the commit ${head} as ${VERSION}"
+            exit 1
+          fi
+          GNUPGHOME="$(mktemp -d)"
+          export GNUPGHOME
+          shopt -s nullglob
+          keys=("${GITHUB_WORKSPACE}"/release/signing-keys/maintainers/*.asc)
+          if [ "${#keys[@]}" -eq 0 ]; then
+            echo "::error::signing-keys/maintainers/ holds no *.asc public key"
+            exit 1
+          fi
+          for key in "${keys[@]}"; do
+            gpg --batch --import "${key}"
+          done
+          if ! git -C source -c gpg.format=openpgp -c gpg.program=gpg \
+            -c gpg.openpgp.program=gpg verify-tag "${ref}"; then
+            echo "::error::the tag ${VERSION} has no good signature from a key in" \
+              "signing-keys/maintainers/"
+            exit 1
+          fi
+          gpgconf --kill all || true
+          rm -rf "${GNUPGHOME}"
+          if ! git -C source merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::the tagged commit ${head} is not on main"
+            exit 1
+          fi
+          echo "commit=${head}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: source/go.mod
+          cache: false
+
+      # A docker-container builder exports the multi-platform OCI layouts.
+      # The Dockerfile cross-compiles on the build platform, so no emulation
+      # is needed. BuildKit is pinned as the distro pins it.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.33.1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+
+      # The input reaches the program through the environment, never the
+      # script, and the program refuses anything but vX.Y.Z, a run from any
+      # ref but main, and a tag it cannot trust. No token and no registry
+      # login: it builds into dist and pushes nothing. This repository's logs
+      # are public and the source is not, so the program's stderr, which
+      # holds the build's output, goes to a file that is never printed or
+      # uploaded; on a failure only its last line, the program's error, is
+      # shown. Rebuild the tag locally to see the rest.
+      - name: build
+        working-directory: source
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          log="$(mktemp)"
+          if ! go run ./cmd/release \
+            -version "${VERSION}" \
+            -ref "${GITHUB_REF}" \
+            -source-branch main \
+            -tag-keys "${GITHUB_WORKSPACE}/release/signing-keys/maintainers" \
+            -dist "${RUNNER_TEMP}/dist" 2> "${log}"; then
+            echo "::error::$(tail -n 1 "${log}")"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          include-hidden-files: false
+          retention-days: 1
+
+  publish:
+    name: Publish
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    environment: release
+    # A fresh machine: nothing the build job ran is here.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # contents creates the draft release, uploads to it and publishes it,
+    # which makes its tag; packages pushes the images and their cosign
+    # signatures. Neither reaches holos-run/machines-api.
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: version
+        env:
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if ! [[ "${VERSION}" =~ ${re} ]]; then
+            echo "::error::version is not vX.Y.Z"
+            exit 1
+          fi
+          if ! [[ "${COMMIT}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::the build job reported no commit"
+            exit 1
+          fi
+
+      # signing-keys/ only; nothing of this checkout runs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: release
+          persist-credentials: false
+
+      # A pinned crane and cosign, each checked against the sha256 its
+      # release lists. Move a version and its sum together.
+      - name: install crane and cosign
+        env:
+          CRANE_VERSION: v0.22.1
+          CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+          COSIGN_VERSION: v3.1.6
+          COSIGN_SHA256: 318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6
+        run: |
+          bin="${RUNNER_TEMP}/bin"
+          mkdir -p "${bin}"
+          dl="$(mktemp -d)"
+          gcr=https://github.com/google/go-containerregistry/releases/download
+          curl -fsSL --retry 3 -o "${dl}/crane.tar.gz" \
+            "${gcr}/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz"
+          echo "${CRANE_SHA256}  ${dl}/crane.tar.gz" | sha256sum --check --strict
+          tar -xzf "${dl}/crane.tar.gz" -C "${bin}" crane
+          curl -fsSL --retry 3 -o "${bin}/cosign" \
+            "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
+          echo "${COSIGN_SHA256}  ${bin}/cosign" | sha256sum --check --strict
+          chmod 0755 "${bin}/crane" "${bin}/cosign"
+          rm -rf "${dl}"
+          echo "${bin}" >> "${GITHUB_PATH}"
+          "${bin}/crane" version
+          "${bin}/cosign" version
+
+      # The signing secrets are checked against the public keys committed
+      # here before anything is pushed, so a swapped, stale or mistyped
+      # secret fails the run while nothing is published. The co-signing key
+      # is imported into a keyring of its own, must be the one key whose
+      # fingerprint signing-keys/cosigning.fpr names, must sign with its
+      # passphrase, and its signature must verify with
+      # signing-keys/cosigning.asc, which must carry a certification by a key
+      # in signing-keys/maintainers/; cosign.pub.asc must be its good
+      # signature of cosign.pub. COSIGN_KEY must open with COSIGN_PASSWORD
+      # and be the private half of signing-keys/cosign.pub.
+      - name: the signing secrets match the keys here
+        env:
+          HOLOS_COSIGNING_GPG_KEY: ${{ secrets.HOLOS_COSIGNING_GPG_KEY }}
+          HOLOS_COSIGNING_GPG_PASSPHRASE: ${{ secrets.HOLOS_COSIGNING_GPG_PASSPHRASE }}
+          COSIGN_KEY: ${{ secrets.COSIGN_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          keys="${GITHUB_WORKSPACE}/release/signing-keys"
+          fpr="$(tr -d '[:space:]' < "${keys}/cosigning.fpr")"
+          if ! [[ "${fpr}" =~ ^[0-9A-F]{40}$ ]]; then
+            echo "::error::signing-keys/cosigning.fpr holds no fingerprint (40 upper-case hex digits)"
+            exit 1
+          fi
+          for v in HOLOS_COSIGNING_GPG_KEY HOLOS_COSIGNING_GPG_PASSPHRASE COSIGN_KEY COSIGN_PASSWORD; do
+            if [ -z "${!v}" ]; then
+              echo "::error::the secret ${v} is not set in the release environment"
+              exit 1
+            fi
+          done
+          work="$(mktemp -d)"
+          secret="$(mktemp -d)"
+          public="$(mktemp -d)"
+          cleanup() {
+            GNUPGHOME="${secret}" gpgconf --kill all || true
+            GNUPGHOME="${public}" gpgconf --kill all || true
+            rm -rf "${work}" "${secret}" "${public}"
+          }
+          trap cleanup EXIT
+          sgpg() {
+            GNUPGHOME="${secret}" gpg --batch --pinentry-mode loopback \
+              --passphrase-fd 3 "$@" 3<<<"${HOLOS_COSIGNING_GPG_PASSPHRASE}"
+          }
+          pgpg() { GNUPGHOME="${public}" gpg --batch "$@"; }
+
+          sgpg --import <<<"${HOLOS_COSIGNING_GPG_KEY}"
+          got="$(sgpg --with-colons --list-secret-keys | awk -F: '$1=="fpr"{print $10; exit}')"
+          n="$(sgpg --with-colons --list-secret-keys | awk -F: '$1=="sec"' | wc -l)"
+          if [ "${n}" -ne 1 ] || [ "${got}" != "${fpr}" ]; then
+            echo "::error::HOLOS_COSIGNING_GPG_KEY holds ${n} secret key(s), ${got}," \
+              "not the one key ${fpr} of signing-keys/cosigning.fpr"
+            exit 1
+          fi
+          echo probe > "${work}/probe"
+          sgpg --local-user "${fpr}!" --armor --detach-sign \
+            --output "${work}/probe.asc" "${work}/probe"
+
+          for key in "${keys}"/maintainers/*.asc; do pgpg --import "${key}"; done
+          maintainers="$(for key in "${keys}"/maintainers/*.asc; do
+            pgpg --with-colons --show-keys "${key}" | awk -F: '$1=="pub"{print $5}'
+          done)"
+          pgpg --import "${keys}/cosigning.asc"
+          if ! pgpg --with-colons --list-keys "${fpr}" | awk -F: '$1=="fpr"{print $10; exit}' \
+            | grep -qx "${fpr}"; then
+            echo "::error::signing-keys/cosigning.asc is not the key ${fpr}"
+            exit 1
+          fi
+          certifiers="$(pgpg --with-colons --check-signatures "${fpr}" \
+            | awk -F: '$1=="sig" && $2=="!" {print $5}')"
+          if ! grep -qxF -f <(echo "${maintainers}") <<<"${certifiers}"; then
+            echo "::error::signing-keys/cosigning.asc carries no good certification" \
+              "by a key in signing-keys/maintainers/"
+            exit 1
+          fi
+          verify() {
+            pgpg --status-fd 1 --verify "$1" "$2" 2>/dev/null \
+              | grep -q "^\[GNUPG:\] VALIDSIG ${fpr} "
+          }
+          if ! verify "${work}/probe.asc" "${work}/probe"; then
+            echo "::error::a signature by HOLOS_COSIGNING_GPG_KEY does not verify with signing-keys/cosigning.asc"
+            exit 1
+          fi
+          if ! verify "${keys}/cosign.pub.asc" "${keys}/cosign.pub"; then
+            echo "::error::signing-keys/cosign.pub.asc is not a good signature of cosign.pub by ${fpr}"
+            exit 1
+          fi
+
+          (cd "${work}" && cosign public-key --key env://COSIGN_KEY --outfile cosign.pub)
+          if ! cmp -s "${work}/cosign.pub" "${keys}/cosign.pub"; then
+            echo "::error::COSIGN_KEY is not the private half of signing-keys/cosign.pub"
+            exit 1
+          fi
+
+      # A version is released once: no tag of it here, and no release or
+      # draft for it, on any page of the list (the by-tag call does not see
+      # drafts).
+      - name: the version is not released
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          code="$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" -H 'Accept: application/vnd.github+json' \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/ref/tags/${VERSION}")"
+          if [ "${code}" != 404 ]; then
+            echo "::error::looking up the tag ${VERSION} answered ${code}, not 404: it exists, or the check failed"
+            exit 1
+          fi
+          tags="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -qxF "${VERSION}" <<<"${tags}"; then
+            echo "::error::${GITHUB_REPOSITORY} already has a release or a draft for ${VERSION};" \
+              "delete a draft a failed run left (gh release delete ${VERSION}) to dispatch it again"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/in
+
+      # The artifact is the build job's output, made by code of
+      # holos-run/machines-api: only the names a release has are accepted,
+      # every one a plain file. The OCI layouts are checked here, not taken
+      # from anything the build reported: each index.json names one image
+      # index whose blob has that digest and holds an image for linux/amd64
+      # and linux/arm64. checksums is computed here.
+      - name: the build's files
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          in="${RUNNER_TEMP}/in"
+          out="${RUNNER_TEMP}/out"
+          mkdir -p "${out}"
+          v="${VERSION//./\\.}"
+          allow="^(kubectl-machines_${v}_(linux|darwin)_(amd64|arm64)\.tar\.gz|machines-api-crds-${v}\.yaml"
+          allow+="|images/(machines-api|machines-init)/(oci-layout|index\.json|blobs/sha256/[0-9a-f]{64}))$"
+          bad="$(cd "${in}" && find . -mindepth 1 ! -type d ! -type f -printf '%P\n')"
+          if [ -n "${bad}" ]; then
+            echo "::error::the artifact holds something other than files and directories"
+            exit 1
+          fi
+          files="$(cd "${in}" && find . -type f -printf '%P\n' | LC_ALL=C sort)"
+          if grep -Evq "${allow}" <<<"${files}"; then
+            echo "::error::the artifact holds a file a release does not have:"
+            grep -Ev "${allow}" <<<"${files}"
+            exit 1
+          fi
+          mapfile -t assets < <(grep -Ev '^images/' <<<"${files}")
+          if [ "${#assets[@]}" -ne 5 ] \
+            || ! printf '%s\n' "${assets[@]}" | grep -qx "machines-api-crds-${v}\.yaml"; then
+            echo "::error::the artifact does not hold four kubectl-machines archives and the CRDs"
+            exit 1
+          fi
+          (cd "${in}" && sha256sum -- "${assets[@]}") > "${out}/checksums"
+          cat "${out}/checksums"
+
+          for name in machines-api machines-init; do
+            layout="${in}/images/${name}"
+            jq -e '.imageLayoutVersion == "1.0.0"' "${layout}/oci-layout" > /dev/null
+            digest="$(jq -er '.manifests | if length == 1 then .[0] else error("not one manifest") end
+              | select(.mediaType == "application/vnd.oci.image.index.v1+json") | .digest' \
+              "${layout}/index.json")"
+            if ! [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::the ${name} layout names no image index"
+              exit 1
+            fi
+            blob="${layout}/blobs/sha256/${digest#sha256:}"
+            if [ "$(sha256sum < "${blob}" | cut -d' ' -f1)" != "${digest#sha256:}" ]; then
+              echo "::error::the ${name} layout's index blob does not have the digest ${digest}"
+              exit 1
+            fi
+            jq -e '[.manifests[].platform | select(.) | "\(.os)/\(.architecture)"] as $have
+              | ["linux/amd64", "linux/arm64"] | all(. as $w | $have | index($w))' "${blob}" > /dev/null
+          done
+
+      # In one step, so each digest is read once, from the layout, into a
+      # variable, and used from there: the push is checked against it, the
+      # registry's answer for the tag is checked against it, digests is
+      # written from it, and cosign signs it. checksums and digests are then
+      # signed with the co-signing key, imported again into a keyring of its
+      # own, and every signature is verified with the public keys here. The
+      # cosign commands are copied in holos-run/machines-api's
+      # cmd/release/cosign_test.go, which runs them; change both together.
+      - name: push and sign
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOLOS_COSIGNING_GPG_KEY: ${{ secrets.HOLOS_COSIGNING_GPG_KEY }}
+          HOLOS_COSIGNING_GPG_PASSPHRASE: ${{ secrets.HOLOS_COSIGNING_GPG_PASSPHRASE }}
+          COSIGN_KEY: ${{ secrets.COSIGN_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          keys="${GITHUB_WORKSPACE}/release/signing-keys"
+          in="${RUNNER_TEMP}/in"
+          out="${RUNNER_TEMP}/out"
+          fpr="$(tr -d '[:space:]' < "${keys}/cosigning.fpr")"
+          crane auth login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin <<<"${GH_TOKEN}"
+
+          refs=()
+          for name in machines-api machines-init; do
+            layout="${in}/images/${name}"
+            repo="ghcr.io/holos-run/${name}"
+            digest="$(jq -er '.manifests[0].digest' "${layout}/index.json")"
+            pushed="$(crane push "${layout}" "${repo}:${VERSION}")"
+            if [ "${pushed}" != "${repo}@${digest}" ]; then
+              echo "::error::pushing ${name} made ${pushed}, not ${repo}@${digest}"
+              exit 1
+            fi
+            served="$(crane digest "${repo}:${VERSION}")"
+            if [ "${served}" != "${digest}" ]; then
+              echo "::error::${repo}:${VERSION} resolves to ${served}, not ${digest}"
+              exit 1
+            fi
+            refs+=("${repo}@${digest}")
+          done
+          printf '%s\n' "${refs[@]}" > "${out}/digests"
+
+          secret="$(mktemp -d)"
+          public="$(mktemp -d)"
+          cleanup() {
+            GNUPGHOME="${secret}" gpgconf --kill all || true
+            GNUPGHOME="${public}" gpgconf --kill all || true
+            rm -rf "${secret}" "${public}"
+          }
+          trap cleanup EXIT
+          sgpg() {
+            GNUPGHOME="${secret}" gpg --batch --pinentry-mode loopback \
+              --passphrase-fd 3 "$@" 3<<<"${HOLOS_COSIGNING_GPG_PASSPHRASE}"
+          }
+          sgpg --import <<<"${HOLOS_COSIGNING_GPG_KEY}"
+          GNUPGHOME="${public}" gpg --batch --import "${keys}/cosigning.asc"
+          for f in checksums digests; do
+            sgpg --yes --local-user "${fpr}!" --armor --detach-sign \
+              --output "${out}/${f}.asc" "${out}/${f}"
+            if ! GNUPGHOME="${public}" gpg --batch --status-fd 1 \
+              --verify "${out}/${f}.asc" "${out}/${f}" 2>/dev/null \
+              | grep -q "^\[GNUPG:\] VALIDSIG ${fpr} "; then
+              echo "::error::${f}.asc does not verify with signing-keys/cosigning.asc"
+              exit 1
+            fi
+          done
+
+          for ref in "${refs[@]}"; do
+            cosign sign --key env://COSIGN_KEY --use-signing-config=false \
+              --tlog-upload=false --yes "${ref}"
+            cosign verify --key "${keys}/cosign.pub" --insecure-ignore-tlog=true \
+              "${ref}" > /dev/null
+          done
+
+      # The draft is made, filled by its id, and read back: every asset is
+      # downloaded again and must be byte for byte what was checked and
+      # signed, and the draft must hold nothing else. Only then is it
+      # published, the last step, which makes the tag <version> here on the
+      # dispatched commit. make_latest "legacy" leaves the latest-release
+      # choice to GitHub's date and semver rule, so a patch to an older line
+      # does not become the latest.
+      - name: draft, check and publish
+        env:
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          in="${RUNNER_TEMP}/in"
+          out="${RUNNER_TEMP}/out"
+          assets=()
+          while read -r _ name; do assets+=("${in}/${name}"); done < "${out}/checksums"
+          assets+=("${out}/checksums" "${out}/checksums.asc" "${out}/digests" "${out}/digests.asc")
+          readme="https://github.com/${GITHUB_REPOSITORY}#verify"
+          # shellcheck disable=SC2016 # the backticks are markdown
+          notes="$(printf '%s\n\n%s\n\n%s\n%s\n\n%s\n' \
+            "machines-api ${VERSION}, built from holos-run/machines-api at its signed tag ${VERSION}, commit ${COMMIT}." \
+            "Images, multi-arch (linux/amd64, linux/arm64), each signed with cosign:" \
+            "$(sed 's/^/- `/; s/$/`/' "${out}/digests")" \
+            "" \
+            "checksums and digests are signed by the Holos project co-signing key. See ${readme}.")"
+          id="$(jq -n --arg tag "${VERSION}" --arg sha "${GITHUB_SHA}" --arg body "${notes}" \
+            '{tag_name: $tag, target_commitish: $sha, name: $tag, body: $body, draft: true}' \
+            | gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" --input - --jq .id)"
+          if ! [[ "${id}" =~ ^[0-9]+$ ]]; then
+            echo "::error::creating the draft returned no id"
+            exit 1
+          fi
+          echo "draft release ${id}"
+          uploads="https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${id}/assets"
+          for f in "${assets[@]}"; do
+            curl -fsS --retry 3 -o /dev/null -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" -H 'Content-Type: application/octet-stream' \
+              --data-binary "@${f}" "${uploads}?name=$(basename "${f}")"
+          done
+
+          back="$(mktemp -d)"
+          listed="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${id}" \
+            --jq '"\(.draft) \(.tag_name)", (.assets[] | "\(.id) \(.name)")')"
+          if [ "$(head -n 1 <<<"${listed}")" != "true ${VERSION}" ]; then
+            echo "::error::release ${id} is not the draft of ${VERSION}"
+            exit 1
+          fi
+          want="$(for f in "${assets[@]}"; do basename "${f}"; done | LC_ALL=C sort)"
+          got="$(tail -n +2 <<<"${listed}" | cut -d' ' -f2 | LC_ALL=C sort)"
+          if [ "${got}" != "${want}" ]; then
+            echo "::error::the draft holds other assets than were uploaded"
+            exit 1
+          fi
+          while read -r aid name; do
+            curl -fsSL --retry 3 -o "${back}/${name}" \
+              -H "Authorization: Bearer ${GH_TOKEN}" -H 'Accept: application/octet-stream' \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/assets/${aid}"
+          done < <(tail -n +2 <<<"${listed}")
+          for f in "${assets[@]}"; do
+            if ! cmp -s "${f}" "${back}/$(basename "${f}")"; then
+              echo "::error::the draft's $(basename "${f}") is not what was signed"
+              exit 1
+            fi
+          done
+
+          url="$(gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${id}" \
+            -F draft=false -f make_latest=legacy --jq .html_url)"
+          echo "published ${url}"
+          echo "Published ${url}" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: a draft may be left
+        if: failure()
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          echo "::error::nothing was published. If a draft release ${VERSION} exists, it is" \
+            "unsigned or incomplete: delete it (gh release delete ${VERSION}" \
+            "-R ${GITHUB_REPOSITORY}) before dispatching ${VERSION} again. Images pushed" \
+            "by a failed run are overwritten by the next."
