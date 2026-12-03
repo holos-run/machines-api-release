@@ -209,9 +209,10 @@ when the secrets are stored. Steps 4 to 9 need an organization owner.
    for a passphrase for the new key; choose a long random one.
 
    ```sh
-   gpg --quick-gen-key "Holos Project Co-signing Key <EMAIL>" ed25519 sign 2y
-   FPR="$(gpg --with-colons --list-keys "Holos Project Co-signing Key" | awk -F: '$1=="fpr"{print $10; exit}')"
+   gpg --quick-gen-key "Holos Project (Co-Signing Key) <co-signing-key@holos.run>" ed25519 sign never
+   FPR="$(gpg --with-colons --list-keys "co-signing-key@holos.run" | awk -F: '$1=="fpr"{print $10; exit}')"
    gpg --local-user 7716CCA9F8F7BE25 --quick-sign-key "$FPR"
+   gpg --local-user 9367030A05E132E6 --quick-sign-key "$FPR"
    gpg --armor --export-options export-clean --export "$FPR" > cosigning.asc
    echo "$FPR" > cosigning.fpr
    gpg --armor --export-secret-keys "$FPR" > cosigning.secret.asc
@@ -221,17 +222,16 @@ when the secrets are stored. Steps 4 to 9 need an organization owner.
    revocation certificate gpg wrote to
    `~/.gnupg/openpgp-revocs.d/$FPR.rev` offline too. Do not export
    `cosigning.asc` with `export-minimal`: that drops the certification.
-   Before the key expires, extend it (`gpg --quick-set-expire "$FPR" 2y`),
-   export `cosigning.asc` again and commit it; signatures made before the
-   expiry still verify.
 
 2. **The cosign key.** Make the pair, with a long random password, and sign
    the public key with the co-signing key:
 
    ```sh
-   cosign generate-key-pair       # writes cosign.key and cosign.pub; asks for COSIGN_PASSWORD
+   cosign generate-key-pair
    gpg --local-user "$FPR" --armor --detach-sign --output cosign.pub.asc cosign.pub
    ```
+
+   writes cosign.key and cosign.pub; asks for COSIGN_PASSWORD
 
 3. **Commit the public keys** to this repository, through a reviewed pull
    request, replacing the placeholders: `cosigning.asc`, `cosigning.fpr`,

@@ -1,3 +1,4 @@
-PLACEHOLDER, not a key. Replace this file with cosign.pub from
-`cosign generate-key-pair` (README.md, One-time setup, step 2). The
-Release workflow refuses to run until it is replaced.
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEetssRbpgbAXt8PVA44IYjJmjvLO7
+KHAexS+QshHCzplQCBetDvwy+A+ejFCVUf0LDjd50AiKLtaI/sBJYCB1BA==
+-----END PUBLIC KEY-----
