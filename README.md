@@ -24,13 +24,14 @@ no certificate.
 
 | File | What it is |
 | --- | --- |
-| `signing-keys/maintainers/7716CCA9F8F7BE25.asc` | the owner's personal OpenPGP key, fingerprint `6BEC F977 6F93 E9F8 7BE9  A2B8 7716 CCA9 F8F7 BE25`. It signs each release tag in holos-run/machines-api, and certifies the co-signing key. |
-| `signing-keys/cosigning.asc` | the Holos project co-signing key, an OpenPGP key that signs `checksums` and `digests` of every release, with its certification by 7716CCA9F8F7BE25. |
+| `signing-keys/maintainers/7716CCA9F8F7BE25.asc` | the owner's personal OpenPGP key, fingerprint `6BEC F977 6F93 E9F8 7BE9  A2B8 7716 CCA9 F8F7 BE25`. It signs each release tag in holos-run/machines-api. |
+| `signing-keys/maintainers/9367030A05E132E6.asc` | the owner's OpenPGP key, fingerprint `92D9 88D1 D482 0C4C ABF1  45E9 9367 030A 05E1 32E6`, which certifies the co-signing key. |
+| `signing-keys/cosigning.asc` | the Holos project co-signing key, an OpenPGP key that signs `checksums` and `digests` of every release, with its certification by 9367030A05E132E6. |
 | `signing-keys/cosigning.fpr` | the co-signing key's fingerprint, which the workflow holds its secret key to. |
 | `signing-keys/cosign.pub` | the cosign public key the images are verified with. |
 | `signing-keys/cosign.pub.asc` | the co-signing key's signature of `cosign.pub`. |
 
-So a person who trusts 7716CCA9F8F7BE25, by its fingerprint above, checked
+So a person who trusts 9367030A05E132E6, by its fingerprint above, checked
 out of band, can check the co-signing key, through it every asset and the
 digests of the images, and through `cosign.pub.asc` the cosign key that signs
 the images themselves.
@@ -70,18 +71,18 @@ certification:
 ```sh
 git clone https://github.com/holos-run/machines-api-release
 cd machines-api-release
-gpg --import signing-keys/maintainers/7716CCA9F8F7BE25.asc
-gpg --fingerprint 7716CCA9F8F7BE25    # must be 6BEC F977 6F93 E9F8 7BE9  A2B8 7716 CCA9 F8F7 BE25
+gpg --import signing-keys/maintainers/9367030A05E132E6.asc
+gpg --fingerprint 9367030A05E132E6    # must be 92D9 88D1 D482 0C4C ABF1  45E9 9367 030A 05E1 32E6
 gpg --import signing-keys/cosigning.asc
 gpg --check-signatures "$(cat signing-keys/cosigning.fpr)"
 ```
 
-The last command must list a `sig!` line by `7716CCA9F8F7BE25` on the
+The last command must list a `sig!` line by `9367030A05E132E6` on the
 co-signing key's user ID: the owner's good certification. To have gpg show
 the co-signing key's signatures as fully valid, rather than of unknown
 validity, certify it yourself with
 `gpg --quick-lsign-key "$(cat signing-keys/cosigning.fpr)"`, or mark
-7716CCA9F8F7BE25 as trusted with `gpg --edit-key 7716CCA9F8F7BE25 trust`.
+9367030A05E132E6 as trusted with `gpg --edit-key 9367030A05E132E6 trust`.
 
 Then, for a release, in the directory the assets are in:
 
@@ -199,7 +200,7 @@ main; the ruleset below requires one.
 
 ## One-time setup
 
-Made once by the owner, on a machine that holds 7716CCA9F8F7BE25. Steps 1
+Made once by the owner, on a machine that holds 9367030A05E132E6. Steps 1
 and 2 make secret keys: work in a directory outside any repository, keep the
 secret keys and their passphrases offline, and delete the working copies
 when the secrets are stored. Steps 4 to 9 need an organization owner.
@@ -211,7 +212,6 @@ when the secrets are stored. Steps 4 to 9 need an organization owner.
    ```sh
    gpg --quick-gen-key "Holos Project (Co-Signing Key) <co-signing-key@holos.run>" ed25519 sign never
    FPR="$(gpg --with-colons --list-keys "co-signing-key@holos.run" | awk -F: '$1=="fpr"{print $10; exit}')"
-   gpg --local-user 7716CCA9F8F7BE25 --quick-sign-key "$FPR"
    gpg --local-user 9367030A05E132E6 --quick-sign-key "$FPR"
    gpg --armor --export-options export-clean --export "$FPR" > cosigning.asc
    echo "$FPR" > cosigning.fpr
