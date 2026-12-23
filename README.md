@@ -1,3 +1,8 @@
+> [!NOTE]
+> This repository is archived since 2026-12-23. It held the releases of the machines API.
+> The Holos API replaces the machines API on the Holos platform. What was
+> released stays available, and nothing here is maintained.
+
 # machines-api-release
 
 The public releases of machines-api, a Go service that answers a stock `fly`
